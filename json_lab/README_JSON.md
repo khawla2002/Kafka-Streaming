@@ -1,75 +1,28 @@
-#  Part II — Kafka Streaming with JSON Data
+# Kafka Streaming with JSON
 
-This lab builds on the CSV lab and introduces **structured JSON events**.
+## Dataset
+2015-summary.json contains newline-delimited flight records.
 
-JSON is self-describing and closer to real-world streaming systems.
+## Producers and Consumers
+- producer_json.py: streams JSON records and supports CSV-to-JSON conversion.
+- consumer_json.py: consumes and parses JSON messages.
+- producer_dirty_json.py: converts dirty CSV records into JSON and validates them.
+- consumer_dirty_json.py: consumes valid and rejected JSON events.
 
----
+## Kafka Topics
+- events_json_raw: all valid JSON events.
+- events_json_filtered: flight events with count >= 100.
+- transactions_dirty_json: valid transaction events.
+- transactions_dirty_json_errors: rejected transaction events.
 
-## Objectives
+## Schema Evolution
+The transaction producer includes a currency field. The consumer uses get() with a default value, allowing it to handle missing fields and additional fields.
 
-By the end of this lab, you should be able to:
+## Replay and Debugging
+Consumers use auto_offset_reset=earliest and configurable consumer groups. A new group can replay retained Kafka messages.
 
-- Stream structured JSON events
-- Handle schema changes
-- Design Kafka pipelines for real applications
+## Schema Decisions
+Transaction IDs and user IDs are integers, amounts are floating-point numbers, and timestamps are strings. Flight origin and destination are strings and count is an integer.
 
----
-
-## Tasks
-
-### Task 1 — From CSV to JSON
-- Convert CSV rows into JSON objects
-- Decide field names and data types
-
----
-
-### Task 2 — JSON Producer (Python)
-- Implement a producer that:
-  - Sends JSON messages
-  - Ensures valid serialization
-  - Handles malformed records
-
----
-
-### Task 3 — JSON Consumer (Python)
-- Parse JSON messages
-- Extract fields
-- Detect malformed events
-
----
-
-### Task 4 — Schema Evolution
-- Modify JSON structure
-- Add and remove fields
-- Observe consumer behavior
-
----
-
-### Task 5 — Topic Derivation
-- Create multiple topics:
-  - Raw events
-  - Filtered events
-- Route messages accordingly
-
----
-
-### Task 6 — Replay & Debugging
-- Replay historical JSON data
-- Debug incorrect events
-- Use Kafka as an event log
-
----
-
-##  Reflection Questions
-
-- Why is JSON better than CSV for streaming?
-- What problems does schema evolution introduce?
-- Why is Kafka often used as a source of truth?
-
----
-
-##  Deliverable
-Submit:
-- Updated producers and consumers
-- Explanation of schema decisions
+## Reflection
+JSON is self-describing and supports structured fields, unlike CSV. Schema evolution can cause compatibility problems when fields are added, removed, or change types. Kafka retains events and offsets, making replay and debugging possible.
