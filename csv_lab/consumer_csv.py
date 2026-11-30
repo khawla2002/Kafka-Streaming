@@ -4,7 +4,7 @@ from kafka import KafkaConsumer
 consumer = KafkaConsumer(
     "transactions",
     bootstrap_servers="localhost:9092",
-    group_id="csv-consumer-group",
+    group_id="csv-consumer-group-2",
     auto_offset_reset="earliest",
     enable_auto_commit=False
 )
