@@ -1,5 +1,10 @@
-advanced_spark_lab/checkpoints/.venv/
+# Python
+.venv/
 __pycache__/
-.DS_Store
 *.pyc
+
+# macOS
+.DS_Store
+
+# Spark generated state
 advanced_spark_lab/checkpoints/

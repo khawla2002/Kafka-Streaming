@@ -1,208 +1,162 @@
-
 # Advanced Spark Structured Streaming
+
 ## Time, State, and Data Quality
 
 ### 1. Lab Overview
 
-This lab explores advanced Spark Structured Streaming concepts using Kafka and a dirty transaction dataset.
+This lab explores advanced Spark Structured Streaming concepts using Kafka and a dirty JSON sensor-event dataset.
 
-The application validates incoming JSON events, separates valid and invalid records, and performs event-time aggregations.
+The application reads JSON events from Kafka, validates their fields, separates valid and invalid records, and performs event-time aggregations using tumbling, sliding, and session windows.
 
-### 2. Dataset
+### 2. Dataset and Input
 
-Input:
-`csv_lab/data/transactions_dirty.csv`
+Input file:
 
-The original dataset was not modified.
+`advanced_spark_lab/data/events_dirty.json`
 
-The fields used were:
-- transaction_id
-- user_id
-- amount
-- timestamp
+The original dataset was not modified. The producer sends the original non-empty JSON lines to Kafka without changing their contents.
 
-The grouping key is user_id and the event-time field is timestamp.
+Kafka topic:
+
+`advanced_events`
+
+The event fields are:
+
+- `device_id`
+- `event_time`
+- `temperature`
+- `country`
+
+The event-time field is `event_time`, and the aggregation grouping key is `device_id`.
 
 ### 3. Data Quality and Validation
 
-The application checks:
-- Missing transaction IDs
-- Invalid transaction IDs
-- Missing user IDs
-- Invalid user IDs
-- Missing amounts
-- Non-numeric amounts
-- Non-positive amounts
-- Missing timestamps
-- Invalid timestamp formats
+The application parses incoming JSON records and checks:
 
-Invalid records are separated from valid records and displayed with their original payload and rejection reason.
+- Malformed JSON
+- Missing or invalid device IDs
+- Missing event timestamps
+- Invalid event-time values
+- Missing temperatures
+- Non-numeric temperatures
+- The invalid temperature sentinel value `-999`
+- Temperatures outside the accepted range of -50 to 60
+- Missing countries
+- Country values not included in the accepted country list
 
-Example rejected records:
+Device IDs are expected to follow the `sensor-<number>` format.
 
-| Transaction | Problem |
-|---|---|
-| 3 | Missing amount |
-| 4 | Invalid user ID |
-| 6 | Invalid timestamp |
-| 9 | Non-numeric amount |
-| 11 | Missing timestamp |
-| 12 | Incorrect timestamp format |
+Invalid records are separated from valid records. The invalid output preserves the original payload and includes a rejection reason. A record can have more than one rejection reason.
 
-Duplicate records are preserved and counted separately because no deduplication rule was implemented.
+Examples observed in the run:
+
+| Source line | Problem |
+|---:|---|
+| 4 | Malformed JSON |
+| 10 | Temperature is not numeric (`hot`) |
+| 7 | Invalid temperature sentinel value (`-999`) |
+| 14 | Missing temperature and invalid country |
+| 19 | Invalid country value (`123`) |
+
+Duplicate records are not removed by a deduplication operation.
 
 ### 4. Event Time and Watermark
 
-The event-time field is parsed using:
+The application parses the event timestamp and applies a 10-minute watermark:
 
-`yyyy-MM-dd HH:mm:ss`
+`withWatermark("event_time", "10 minutes")`
 
-The watermark delay is 10 minutes.
+The watermark helps Spark manage event-time state and determine when window results can be finalized.
 
-A synthetic event at 12:00 was sent to advance event-time progress. A second synthetic event at 10:01 was sent afterward to test late-event handling.
+The producer also sends a synthetic control event with timestamp `2025-12-17T14:00:00.000000`, followed by a deliberately old event with timestamp `2025-12-17T10:00:00.000000`.
 
-The expected watermark after processing the 12:00 event is approximately 11:50.
+**Late-event test limitation:** The current console output does not conclusively demonstrate that the deliberately late event was dropped. A `sensor-1` event appears in a sliding-window result covering `09:57–10:02`. Therefore, successful late-event rejection is not claimed as a verified result.
 
-### 5. Tumbling Windows
+### 5. Tumbling Window Aggregation
 
 Configuration:
+
 - Window duration: 5 minutes
 - Slide interval: 5 minutes
-- Grouping key: user_id
+- Grouping key: `device_id`
 - Aggregation: count
 
-Each event belongs to one fixed, non-overlapping window.
+Each event belongs to a fixed, non-overlapping five-minute window.
 
-Use case: Counting transactions per user every five minutes.
+Example from the actual console output:
 
-### 6. Sliding Windows
+| Window start | Window end | Device ID | Count |
+|---|---|---|---:|
+| 2025-12-17 12:10:00 | 2025-12-17 12:15:00 | sensor-47 | 1 |
+| 2025-12-17 12:05:00 | 2025-12-17 12:10:00 | sensor-23 | 1 |
+| 2025-12-17 12:00:00 | 2025-12-17 12:05:00 | sensor-36 | 1 |
+
+### 6. Sliding Window Aggregation
 
 Configuration:
+
 - Window duration: 5 minutes
 - Slide interval: 1 minute
-- Grouping key: user_id
+- Grouping key: `device_id`
 - Aggregation: count
 
-An event can belong to multiple overlapping windows.
+Sliding windows overlap. An event can therefore contribute to multiple windows.
 
-Use case: Monitoring transaction activity over the last five minutes, updated every minute.
+Example from the actual console output:
 
-### 7. Session Windows
+| Window start | Window end | Device ID | Count |
+|---|---|---|---:|
+| 2025-12-17 12:10:00 | 2025-12-17 12:15:00 | sensor-47 | 1 |
+| 2025-12-17 11:37:00 | 2025-12-17 11:42:00 | sensor-27 | 1 |
+| 2025-12-17 12:19:00 | 2025-12-17 12:24:00 | sensor-12 | 1 |
+
+### 7. Session Window Aggregation
 
 Configuration:
+
 - Inactivity gap: 2 minutes
-- Grouping key: user_id
+- Grouping key: `device_id`
 - Aggregation: count
 
-Events belonging to the same user are grouped into sessions according to inactivity gaps.
+Events from the same device are grouped into sessions according to the inactivity gap.
 
-Use case: Detecting user activity sessions in an application.
+Example from the actual console output:
 
-### 8. Output Modes
+| Session start | Session end | Device ID | Count |
+|---|---|---|---:|
+| 2025-12-17 12:28:07.067657 | 2025-12-17 12:30:07.067657 | sensor-26 | 1 |
+| 2025-12-17 13:16:07.068820 | 2025-12-17 13:18:07.068820 | sensor-26 | 1 |
+| 2025-12-17 11:38:07.064693 | 2025-12-17 11:40:07.064693 | sensor-27 | 1 |
 
-Append mode was used for all three window aggregations.
+### 8. Output Modes and Checkpoints
 
-Results are emitted when the watermark allows the relevant windows or sessions to be finalized.
+The streaming aggregations use append output mode. Separate checkpoint directories are configured for the invalid-record query and each aggregation:
 
-Update and complete modes can also be tested separately where supported.
+- `checkpoints/invalid`
+- `checkpoints/tumbling`
+- `checkpoints/sliding`
+- `checkpoints/session`
 
-### 9. Results
+Separate checkpoints allow the streaming queries to maintain independent progress and state.
 
-The actual console output is saved in:
+### 9. Experimental Results
 
-`results/run_output.txt`
+The experiment produced console output for all three window types:
 
-See the output log for:
-- Rejected events and rejection reasons
-- Tumbling window results
-- Sliding window results
-- Session window results
+- Tumbling windows: 5-minute fixed windows
+- Sliding windows: 5-minute windows updated every minute
+- Session windows: 2-minute inactivity gap
 
-### 10. Checkpoints
+The invalid-record query also identified malformed JSON and records with missing or invalid field values.
 
-Each query uses a separate checkpoint directory:
+The full console output is saved in:
 
-- checkpoints/invalid
-- checkpoints/tumbling
-- checkpoints/sliding
-- checkpoints/session
+`advanced_spark_lab/results/run_output.txt`
 
-This allows Spark to maintain independent progress and aggregation state.
+The console tables display sample rows and may be truncated by Spark's console output settings.
 
-### 11. Conclusion
+### 10. Conclusion
 
-This lab demonstrates how Spark Structured Streaming handles dirty streaming data, validates events, separates invalid records, processes event time, manages late data through watermarks, and performs tumbling, sliding, and session window aggregations.
+This lab demonstrates how Kafka and Spark Structured Streaming can process JSON sensor events, validate incoming data, separate invalid records, and perform event-time aggregations.
 
-## 7. Experimental Results
-
-The following outputs were obtained by running the Advanced Spark Structured Streaming experiment using the dirty transactions dataset.
-
-### 7.1 Tumbling Window Aggregation
-
-A 5-minute tumbling window was used to count transactions per user.
-
-**Sample output:**
-
-| Window | User ID | Count |
-|---|---:|---:|
-| 10:00–10:05 | 105 | 1 |
-| 10:05–10:10 | 104 | 1 |
-| 10:00–10:05 | 101 | 1 |
-| 10:05–10:10 | 101 | 1 |
-| 10:00–10:05 | 102 | 2 |
-| 10:00–10:05 | 104 | 1 |
-
-### 7.2 Sliding Window Aggregation
-
-A 5-minute sliding window with a 1-minute slide interval was used to count transactions per user.
-
-**Sample output:**
-
-| Window | User ID | Count |
-|---|---:|---:|
-| 09:56–10:01 | 101 | 1 |
-| 09:58–10:03 | 101 | 1 |
-| 10:00–10:05 | 105 | 1 |
-| 09:58–10:03 | 102 | 2 |
-| 10:02–10:07 | 104 | 2 |
-| 10:05–10:10 | 104 | 1 |
-
-### 7.3 Session Window Aggregation
-
-A session window with a 2-minute inactivity gap was used to group transactions by user activity.
-
-**Sample output:**
-
-| Session Window | User ID | Count |
-|---|---:|---:|
-| 10:00:05–10:02:05 | 101 | 1 |
-| 10:05:00–10:07:00 | 101 | 1 |
-| 10:02:45–10:04:45 | 104 | 1 |
-| 10:06:15–10:08:15 | 104 | 1 |
-| 10:00:20–10:02:20 | 102 | 2 |
-| 10:04:10–10:06:10 | 105 | 1 |
-
-### 7.4 Invalid Record Detection
-
-The streaming pipeline also identified invalid transactions and assigned rejection reasons.
-
-**Example rejected record:**
-
-| Field | Value |
-|---|---|
-| Transaction ID | 4 |
-| User ID | abc |
-| Amount | 89.9 |
-| Event Timestamp | 2024-01-01 10:02:00 |
-| Rejection Reason | Invalid user ID |
-
-Other detected problems included missing amounts, non-numeric amounts, missing timestamps, and invalid timestamp formats.
-
-### 7.5 Observations
-
-- Tumbling windows group transactions into fixed, non-overlapping 5-minute intervals.
-- Sliding windows produce overlapping 5-minute intervals, updated every minute.
-- Session windows group transactions based on user activity and a 2-minute inactivity gap.
-- Invalid records are separated from valid transactions and accompanied by rejection reasons.
-- The experiment demonstrates how Spark Structured Streaming can process, validate, and aggregate transaction events received through Kafka.
-
+The experiment successfully produced tumbling, sliding, and session window results. It also demonstrated data-quality checks and the use of a 10-minute event-time watermark. The late-event test was attempted, but its rejection was not conclusively verified in the recorded output.
