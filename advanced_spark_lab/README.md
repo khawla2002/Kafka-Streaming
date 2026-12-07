@@ -1,89 +1,149 @@
 # Advanced Spark Structured Streaming
-
+# Advanced Spark Structured Streaming
 ## Time, State, and Data Quality
 
-### 1. Lab Overview
+## 1. Lab Overview
 
-This lab explores advanced Spark Structured Streaming concepts using Kafka and a dirty JSON sensor-event dataset.
+This lab explores advanced Apache Spark Structured Streaming concepts using Kafka and a dirty JSON sensor-event dataset.
 
-The application reads JSON events from Kafka, validates their fields, separates valid and invalid records, and performs event-time aggregations using tumbling, sliding, and session windows.
+The application:
+- Reads JSON events from Kafka.
+- Parses records using an explicit schema.
+- Validates incoming data and identifies malformed or invalid records.
+- Separates valid and invalid records while preserving rejected payloads and reasons.
+- Uses event-time processing and a 10-minute watermark.
+- Performs tumbling, sliding, and session window aggregations.
 
-### 2. Dataset and Input
+The implementation uses the same grouping key and count aggregation across all three window types to demonstrate how different window configurations affect streaming results.
 
-Input file:
+## 2. Dataset and Kafka Input
+
+**Input dataset:**
 
 `advanced_spark_lab/data/events_dirty.json`
 
-The original dataset was not modified. The producer sends the original non-empty JSON lines to Kafka without changing their contents.
+The original dataset is not modified. The producer sends its original non-empty JSON lines to Kafka without changing their contents.
 
-Kafka topic:
+**Kafka topic:** `advanced_events`
 
-`advanced_events`
+**Event fields:**
 
-The event fields are:
+| Field | Description |
+|---|---|
+| `device_id` | Sensor identifier and aggregation grouping key |
+| `event_time` | Original event timestamp |
+| `temperature` | Temperature value |
+| `country` | Country associated with the event |
 
-- `device_id`
-- `event_time`
-- `temperature`
-- `country`
+The event-time column is `event_time`, and the grouping key for all aggregations is `device_id`.
 
-The event-time field is `event_time`, and the aggregation grouping key is `device_id`.
+## 3. Explicit Schema and Data Quality
 
-### 3. Data Quality and Validation
+### 3.1 Explicit schema
 
-The application parses incoming JSON records and checks:
+The application defines the following JSON schema:
 
-- Malformed JSON
-- Missing or invalid device IDs
-- Missing event timestamps
-- Invalid event-time values
-- Missing temperatures
-- Non-numeric temperatures
-- The invalid temperature sentinel value `-999`
-- Temperatures outside the accepted range of -50 to 60
-- Missing countries
-- Country values not included in the accepted country list
+| Field | Spark type | Purpose |
+|---|---|---|
+| `device_id` | String | Sensor grouping key |
+| `event_time` | String | Original event timestamp |
+| `temperature` | String | Temperature value, validated before aggregation |
+| `country` | String | Country value, validated against the accepted list |
+| `_corrupt_record` | String | Captures malformed JSON records |
 
-Device IDs are expected to follow the `sensor-<number>` format.
+The timestamp is converted to a Spark timestamp for event-time processing. Temperature values are validated before being used in the aggregation pipeline.
 
-Invalid records are separated from valid records. The invalid output preserves the original payload and includes a rejection reason. A record can have more than one rejection reason.
+### 3.2 Validation rules
 
-Examples observed in the run:
+The application checks for:
+
+- Malformed JSON.
+- Missing or invalid device identifiers.
+- Device IDs that do not follow the `sensor-<number>` format.
+- Missing event timestamps.
+- Invalid event-time values.
+- Missing temperatures.
+- Non-numeric temperatures.
+- The invalid temperature sentinel value `-999`.
+- Temperatures outside the accepted range of -50 to 60.
+- Missing country values.
+- Country values outside the accepted country list.
+
+Accepted country values include `FR`, `France`, `USA`, `US`, `United States`, `Germany`, `DE`, `Spain`, and `ES`.
+
+### 3.3 Valid and invalid records
+
+Incoming records are separated into valid and invalid streams.
+
+Invalid records preserve the original payload and include a rejection reason. A single record can have multiple rejection reasons.
+
+Examples observed during execution:
 
 | Source line | Problem |
-|---:|---|
+|---|---|
 | 4 | Malformed JSON |
+| 7 | Invalid temperature sentinel (`-999`) |
 | 10 | Temperature is not numeric (`hot`) |
-| 7 | Invalid temperature sentinel value (`-999`) |
 | 14 | Missing temperature and invalid country |
 | 19 | Invalid country value (`123`) |
 
-Duplicate records are not removed by a deduplication operation.
+One malformed input example was:
 
-### 4. Event Time and Watermark
+`THIS_IS_NOT_JSON`
 
-The application parses the event timestamp and applies a 10-minute watermark:
+It was identified as malformed JSON, with missing required fields also reported.
+
+Another rejected record contained a temperature value of `-999`, which was rejected as an invalid sentinel.
+
+The invalid-record output retains the original payload and rejection reason. Valid records continue through the aggregation queries despite invalid records being present.
+
+Duplicate records are not removed through a deduplication operation.
+
+## 4. Event Time and Watermark
+
+The application uses event-time processing with a 10-minute watermark:
 
 `withWatermark("event_time", "10 minutes")`
 
-The watermark helps Spark manage event-time state and determine when window results can be finalized.
+The watermark allows Spark to manage state for event-time aggregations. It helps determine when window results can be finalized and when old aggregation state can be removed.
 
-The producer also sends a synthetic control event with timestamp `2025-12-17T14:00:00.000000`, followed by a deliberately old event with timestamp `2025-12-17T10:00:00.000000`.
+### Late-event experiment
 
-**Late-event test limitation:** The current console output does not conclusively demonstrate that the deliberately late event was dropped. A `sensor-1` event appears in a sliding-window result covering `09:57–10:02`. Therefore, successful late-event rejection is not claimed as a verified result.
+The producer used in the main application sends:
+- A synthetic control event with timestamp `2025-12-17T14:00:00.000000`.
+- A deliberately old event with timestamp `2025-12-17T10:00:00.000000`.
 
-### 5. Tumbling Window Aggregation
+The original application output alone did not conclusively demonstrate that the deliberately old event was dropped. A `sensor-1` sliding-window result covering `[09:57, 10:02)` appeared in that run.
 
-Configuration:
+A separate controlled Kafka experiment was therefore performed using:
+- A dedicated Kafka topic: `late_test_events`.
+- A separate Spark checkpoint.
+- A 10-minute watermark.
+- A control event to advance the watermark.
+- A deliberately late event.
 
-- Window duration: 5 minutes
-- Slide interval: 5 minutes
-- Grouping key: `device_id`
-- Aggregation: count
+The test advanced the watermark to `2025-12-17 13:50:00 UTC`. After the old event was sent, Spark reported:
 
-Each event belongs to a fixed, non-overlapping five-minute window.
+`numRowsDroppedByWatermark: 1`
 
-Example from the actual console output:
+**Result:** The controlled experiment successfully verified that Spark dropped one late event after the watermark had advanced.
+
+The separate test avoids treating the original application's console output as proof of late-event rejection.
+
+## 5. Tumbling Window Aggregation
+
+**Configuration:**
+
+| Parameter | Value |
+|---|---|
+| Window duration | 5 minutes |
+| Slide interval | 5 minutes |
+| Grouping key | `device_id` |
+| Aggregation | `count` |
+
+Tumbling windows are fixed, non-overlapping intervals. Each event belongs to exactly one window.
+
+**Examples from the actual application console output:**
 
 | Window start | Window end | Device ID | Count |
 |---|---|---|---:|
@@ -91,18 +151,38 @@ Example from the actual console output:
 | 2025-12-17 12:05:00 | 2025-12-17 12:10:00 | sensor-23 | 1 |
 | 2025-12-17 12:00:00 | 2025-12-17 12:05:00 | sensor-36 | 1 |
 
-### 6. Sliding Window Aggregation
+### Experiment A: Window boundary
 
-Configuration:
+The original dataset did not contain an event exactly on a five-minute boundary. A worked timestamp example was therefore used to illustrate boundary behavior.
 
-- Window duration: 5 minutes
-- Slide interval: 1 minute
-- Grouping key: `device_id`
-- Aggregation: count
+Consider an event at `2025-12-17 12:15:00`.
 
-Sliding windows overlap. An event can therefore contribute to multiple windows.
+It belongs to:
 
-Example from the actual console output:
+`[12:15:00, 12:20:00)`
+
+It does not belong to:
+
+`[12:10:00, 12:15:00)`
+
+The start of a window is inclusive and its end is exclusive. An event exactly on a boundary therefore belongs to the new window.
+
+**Use case:** Periodic reporting, such as counting sensor events every five minutes.
+
+## 6. Sliding Window Aggregation
+
+**Configuration:**
+
+| Parameter | Value |
+|---|---|
+| Window duration | 5 minutes |
+| Slide interval | 1 minute |
+| Grouping key | `device_id` |
+| Aggregation | `count` |
+
+Sliding windows overlap. Because a new window starts every minute while each window lasts five minutes, one event can contribute to multiple windows.
+
+**Examples from the actual application console output:**
 
 | Window start | Window end | Device ID | Count |
 |---|---|---|---:|
@@ -110,17 +190,43 @@ Example from the actual console output:
 | 2025-12-17 11:37:00 | 2025-12-17 11:42:00 | sensor-27 | 1 |
 | 2025-12-17 12:19:00 | 2025-12-17 12:24:00 | sensor-12 | 1 |
 
-### 7. Session Window Aggregation
+### Experiment B: Sliding window overlap
 
-Configuration:
+The original dataset contains an event for `sensor-42` at:
 
-- Inactivity gap: 2 minutes
-- Grouping key: `device_id`
-- Aggregation: count
+`2025-12-17 13:17:07.063211`
 
-Events from the same device are grouped into sessions according to the inactivity gap.
+A separate controlled Spark test used this event to verify the overlapping-window behavior.
 
-Example from the actual console output:
+Spark assigned the event to the following five windows:
+
+| Window | Count |
+|---|---:|
+| [13:13:00, 13:18:00) | 1 |
+| [13:14:00, 13:19:00) | 1 |
+| [13:15:00, 13:20:00) | 1 |
+| [13:16:00, 13:21:00) | 1 |
+| [13:17:00, 13:22:00) | 1 |
+
+**Result:** The test passed. One event contributed to exactly five overlapping windows.
+
+**Use case:** Continuously monitoring recent sensor activity.
+
+## 7. Session Window Aggregation
+
+**Configuration:**
+
+| Parameter | Value |
+|---|---|
+| Inactivity gap | 2 minutes |
+| Grouping key | `device_id` |
+| Aggregation | `count` |
+
+Session windows group events from the same device according to periods of activity separated by inactivity.
+
+Unlike fixed windows, session boundaries depend on the timestamps of the events and the configured inactivity gap.
+
+**Examples from the actual application console output:**
 
 | Session start | Session end | Device ID | Count |
 |---|---|---|---:|
@@ -128,114 +234,9 @@ Example from the actual console output:
 | 2025-12-17 13:16:07.068820 | 2025-12-17 13:18:07.068820 | sensor-26 | 1 |
 | 2025-12-17 11:38:07.064693 | 2025-12-17 11:40:07.064693 | sensor-27 | 1 |
 
-### 8. Output Modes and Checkpoints
+### Experiment C: Changing the session gap
 
-The streaming aggregations use append output mode. Separate checkpoint directories are configured for the invalid-record query and each aggregation:
-
-- `checkpoints/invalid`
-- `checkpoints/tumbling`
-- `checkpoints/sliding`
-- `checkpoints/session`
-
-Separate checkpoints allow the streaming queries to maintain independent progress and state.
-
-### 9. Experimental Results
-
-The experiment produced console output for all three window types:
-
-- Tumbling windows: 5-minute fixed windows
-- Sliding windows: 5-minute windows updated every minute
-- Session windows: 2-minute inactivity gap
-
-The invalid-record query also identified malformed JSON and records with missing or invalid field values.
-
-The full console output is saved in:
-
-`advanced_spark_lab/results/run_output.txt`
-
-The console tables display sample rows and may be truncated by Spark's console output settings.
-
-### 10. Conclusion
-
-This lab demonstrates how Kafka and Spark Structured Streaming can process JSON sensor events, validate incoming data, separate invalid records, and perform event-time aggregations.
-
-The experiment successfully produced tumbling, sliding, and session window results. It also demonstrated data-quality checks and the use of a 10-minute event-time watermark. The late-event test was attempted, but its rejection was not conclusively verified in the recorded output.
-
-## 11. Explicit Schema
-
-The application defines an explicit JSON schema with the following fields:
-
-| Field | Schema type | Purpose |
-|---|---|---|
-| device_id | String | Sensor grouping key |
-| event_time | String | Original event timestamp |
-| temperature | String | Temperature value, validated before aggregation |
-| country | String | Country value, validated against the accepted list |
-| _corrupt_record | String | Captures malformed JSON records |
-
-The event timestamp is converted to a Spark timestamp for event-time processing. The grouping key for all three aggregations is device_id.
-
-## 12. Rejected Data Example
-
-One rejected record from the input was:
-
-```text
-THIS_IS_NOT_JSON
-```
-
-It was rejected because it is not valid JSON. The application classified it as malformed JSON and reported the missing required fields.
-
-Another example was a record containing a temperature value of `-999`. It was rejected because -999 is an invalid temperature sentinel.
-
-The original payload is retained in the invalid-record output together with the rejection reason. Invalid records are separated from valid records, allowing valid events to continue through the aggregation queries.
-
-## 13. Window Experiments
-
-The following are worked timestamp examples illustrating the expected behavior of each window type. They are not additional events claimed to exist in the original dataset. The assignment permits these examples when the source data does not contain suitable boundary or overlap cases.
-
-### Experiment A — Tumbling window boundary
-
-Configuration: five-minute tumbling windows.
-
-Consider an event with timestamp `2025-12-17 12:15:00`.
-
-It belongs to the interval:
-
-`[12:15:00, 12:20:00)`
-
-It does not belong to the preceding interval:
-
-`[12:10:00, 12:15:00)`
-
-The start of a window is inclusive and its end is exclusive. Therefore, an event exactly on a boundary belongs to the new window.
-
-Each event belongs to only one tumbling window.
-
-Use case: periodic reporting, such as counting sensor events every five minutes.
-
-### Experiment B — Sliding window overlap
-
-Configuration: five-minute window duration and one-minute slide.
-
-Consider one event at `2025-12-17 12:10:30`.
-
-It contributes to the following five overlapping windows:
-
-- `[12:06:00, 12:11:00)`
-- `[12:07:00, 12:12:00)`
-- `[12:08:00, 12:13:00)`
-- `[12:09:00, 12:14:00)`
-- `[12:10:00, 12:15:00)`
-
-The same event contributes to five counts because each window lasts five minutes, while a new window starts every minute.
-
-Use case: continuously monitoring recent sensor activity.
-
-### Experiment C — Session windows
-
-Configuration: two-minute inactivity gap.
-
-Consider three events belonging to the same device:
+A controlled Spark test used three events for `sensor-42`:
 
 | Event time | Gap from previous event |
 |---|---|
@@ -243,92 +244,198 @@ Consider three events belonging to the same device:
 | 12:01 | 1 minute |
 | 12:04 | 3 minutes |
 
-With a two-minute inactivity gap, the first two events form one session. The third event starts a new session because the gap from the preceding event exceeds two minutes.
+**With a 2-minute inactivity gap**, Spark produced two sessions:
 
-If the inactivity gap is increased to four minutes, all three events can form one session. A larger gap tends to merge sessions, while a smaller gap tends to split them.
+| Session | Count |
+|---|---:|
+| 13:00–13:03 | 2 |
+| 13:04–13:06 | 1 |
 
-This is a worked example of session behavior; the application was run with the required two-minute gap, but a second gap configuration was not separately executed.
+**With a 4-minute inactivity gap**, Spark produced one session:
 
-Use case: identifying periods of continuous device activity separated by inactivity.
+| Session | Count |
+|---|---:|
+| 13:00–13:08 | 3 |
 
-### Window comparison
+**Result:** Both configurations were tested successfully. Increasing the inactivity gap merged the three events into one session, whereas the smaller gap produced two sessions.
 
-| Window type | How events are grouped | Example use case |
+The timestamps shown in the test output are in UTC.
+
+**Use case:** Identifying periods of continuous device activity separated by inactivity.
+
+## 8. Window Comparison
+
+| Window type | Grouping behavior | Configuration | Example use case |
+|---|---|---|---|
+| Tumbling | Fixed, non-overlapping intervals | 5-minute window | Periodic reporting |
+| Sliding | Overlapping time intervals | 5-minute window, 1-minute slide | Continuous monitoring |
+| Session | Groups separated by inactivity | 2-minute gap | Detecting activity sessions |
+
+All three application queries use:
+- Event-time processing.
+- `device_id` as the grouping key.
+- Count aggregation.
+
+The main difference is how each window type groups events over time.
+
+## 9. Output Modes and Checkpointing
+
+### 9.1 Output modes
+
+The three window aggregation queries in the main application use **Append** output mode with the console sink.
+
+Append mode emits finalized aggregation rows. With a watermark, results may not appear immediately after an event arrives because Spark waits until the window is considered final.
+
+A separate Spark streaming test using the rate source was performed to verify the other output modes.
+
+| Output mode | Behavior | Test result |
 |---|---|---|
-| Tumbling | Fixed, non-overlapping intervals | Periodic reporting |
-| Sliding | Overlapping time intervals | Continuous monitoring |
-| Session | Groups separated by inactivity | Detecting activity sessions |
+| Append | Emits finalized rows | Successfully used by the main application |
+| Update | Emits rows whose values changed since the previous trigger | Successfully tested |
+| Complete | Emits the entire aggregation result table at each trigger | Successfully tested |
 
-All three application queries use event time, the same grouping key (`device_id`), and count aggregation. Their window configurations are the main difference.
+Both Update and Complete tests produced console output across multiple batches.
 
-## 14. Watermark and Late-Event Experiment
+These tests verified the output modes independently of the main Kafka application.
 
-The application uses a ten-minute event-time watermark.
+### 9.2 Checkpointing
 
-The producer sends a synthetic control event with timestamp `2025-12-17T14:00:00.000000`, followed by a deliberately old event with timestamp `2025-12-17T10:00:00.000000`.
+Each streaming query uses an independent checkpoint directory:
 
-The old event would be considered late once Spark's watermark has advanced beyond its event time. The expected behavior is that sufficiently late data is excluded from stateful aggregation results.
+```text
+advanced_spark_lab/checkpoints/
+├── invalid/
+├── tumbling/
+├── sliding/
+└── session/
+```
 
-However, the recorded output contains a `sensor-1` sliding-window result for `[09:57, 10:02)` with count 1. Therefore, this run does not conclusively demonstrate that the late event was dropped. Successful late-event rejection is not claimed.
+Separate checkpoints allow each query to maintain its own progress and state.
 
-The watermark helps Spark determine when event-time windows can be finalized and old aggregation state can be removed. It is not simply a limit on how long the application runs.
+Additional controlled tests also use separate checkpoint directories so their state does not interfere with the main application.
 
-## 15. Output Modes and Checkpointing
+Checkpoint files are generated runtime state and are excluded from Git using `.gitignore`.
 
-The three window aggregation queries use append output mode with the console sink.
+## 10. Experimental Results Summary
 
-In append mode, a window result is emitted when Spark considers the window final, taking the watermark into account. This means results may not appear immediately after an event arrives.
+The following experiments were completed:
 
-Other output modes have different behavior:
+| Experiment | Verification | Result |
+|---|---|---|
+| JSON parsing and validation | Main Kafka application | Invalid records identified and separated |
+| Valid-record processing | Main Kafka application | Valid records continued through aggregation |
+| Tumbling windows | Main Kafka application | 5-minute aggregation output produced |
+| Sliding windows | Main application and controlled Spark test | 5 overlapping windows verified for one event |
+| Session windows | Main application and controlled Spark test | 2-minute and 4-minute gaps compared successfully |
+| Watermark and late events | Separate controlled Kafka test | One late event dropped after watermark advancement |
+| Append output mode | Main Kafka application | Successfully used |
+| Update output mode | Separate Spark test | Successfully produced output |
+| Complete output mode | Separate Spark test | Successfully produced output |
 
-- Append: emits finalized rows.
-- Update: emits rows that have changed since the previous trigger, where supported.
-- Complete: emits the entire result table, where supported.
+The full console output from the main application is saved in:
 
-Append was the working output mode used in the recorded experiment. Update and complete were not separately verified in this run.
+`advanced_spark_lab/results/run_output.txt`
 
-Each query has an independent checkpoint directory:
+The console tables display sample rows and may be truncated by Spark's console output settings.
 
-- `advanced_spark_lab/checkpoints/invalid`
-- `advanced_spark_lab/checkpoints/tumbling`
-- `advanced_spark_lab/checkpoints/sliding`
-- `advanced_spark_lab/checkpoints/session`
+Controlled experiment scripts are stored in:
 
-This keeps the progress and state of each streaming query separate.
+`advanced_spark_lab/tests/`
 
-## 16. Running the Application
+## 11. Project Structure
 
-Prerequisites: Docker, the Kafka container, Java 17, Python 3.9 or later, the project virtual environment, PySpark, and a compatible Spark Kafka connector.
+```text
+advanced_spark_lab/
+├── data/
+│   └── events_dirty.json
+├── results/
+│   └── run_output.txt
+├── tests/
+│   ├── sliding_overlap_test.py
+│   ├── session_gap_test.py
+│   ├── late_event_test.py
+│   ├── send_late_test_events.py
+│   └── output_modes_test.py
+├── checkpoints/
+│   ├── invalid/
+│   ├── tumbling/
+│   ├── sliding/
+│   └── session/
+├── advanced_streaming.py
+├── send_dirty_events.py
+└── README.md
+```
 
-From the project root, activate the virtual environment and configure Java:
+Checkpoint directories are generated when the streaming queries run and are not intended to be committed to the repository.
+
+## 12. Running the Application
+
+### Prerequisites
+
+- Docker with the Kafka container.
+- Java 17.
+- Python 3.9 or later.
+- Project virtual environment with the required dependencies.
+- PySpark and a compatible Spark Kafka connector.
+
+### Step 1: Activate the environment
+
+From the project root:
 
 ```bash
 source .venv/bin/activate
 export JAVA_HOME=$(/usr/libexec/java_home -v 17)
 ```
 
-Make sure the Kafka Docker container is running. If it is stopped, start it:
+### Step 2: Start Kafka
 
 ```bash
 docker start kafka
 ```
 
-In Terminal 1, start the Spark application:
+If the container is already running, Docker may report that it is already started.
+
+### Step 3: Start the Spark application
+
+In Terminal 1:
 
 ```bash
 python advanced_spark_lab/advanced_streaming.py
 ```
 
-In Terminal 2, from the project root, activate the environment and run the producer:
+### Step 4: Send the dataset to Kafka
+
+In Terminal 2, from the project root:
 
 ```bash
 source .venv/bin/activate
 python advanced_spark_lab/send_dirty_events.py
 ```
 
-The producer sends the original non-empty JSON lines to the `advanced_events` Kafka topic. The Spark application reads and processes these events.
+The producer sends the original non-empty JSON lines to the `advanced_events` topic. The Spark application reads and processes the incoming events.
+
+### Step 5: Review the output
 
 The recorded console output is available at:
 
-`advanced_spark_lab/results/run_output.txt`
+```text
+advanced_spark_lab/results/run_output.txt
+```
+
+## 13. Conclusion
+
+This lab demonstrates how Kafka and Spark Structured Streaming can process dirty JSON sensor events while handling data-quality issues and performing event-time aggregations.
+
+The implementation successfully:
+- Reads JSON events from Kafka using an explicit schema.
+- Identifies malformed records and invalid field values.
+- Separates valid and invalid records while preserving rejected payloads and reasons.
+- Processes valid events despite the presence of invalid input.
+- Applies a 10-minute event-time watermark.
+- Produces tumbling, sliding, and session window aggregations.
+- Uses independent checkpoints for streaming queries.
+
+Additional controlled experiments verified sliding-window overlap, the effect of changing session gaps, late-event rejection after watermark advancement, and the behavior of Append, Update, and Complete output modes.
+
+Together, the main application and controlled tests demonstrate the use of time-based windows, state management, data validation, and output modes in Spark Structured Streaming.
 
