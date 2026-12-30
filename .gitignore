@@ -8,3 +8,4 @@ __pycache__/
 
 # Spark generated state
 advanced_spark_lab/checkpoints/
+spark_lab/checkpoint_*
